@@ -59,7 +59,8 @@ export async function promptUnsupportedReleaseForTests(
         detectedVersion,
         configuration,
         logger,
-        configuredExecutablePath
+        configuredExecutablePath,
+        undefined
     );
 }
 
@@ -68,157 +69,95 @@ export async function activate(
     python: Python,
     logger: Logger
 ) {
-    let rstlintToDisable = false;
     const configuration = container.get<Configuration>(TYPES.Configuration);
-    const disabled = configuration.getLinterDisabled();
-    if (disabled.indexOf('doc8') === -1) {
-        rstlintToDisable = await setupDoc8Linter(
-            context,
-            configuration,
-            logger,
-            python
-        );
-    }
-
-    if (disabled.indexOf('rstcheck') === -1) {
-        await setupRstCheckLinter(context, configuration, logger, python);
-    }
-
-    if (disabled.indexOf('rst-lint') === -1 && !rstlintToDisable) {
-        const rstlintPath = configuration.getRstLintPath();
-        if (rstlintPath) {
-            if (!(await python.checkRstLintInstall())) {
-                logger.warning(
-                    "Didn't detect rst-lint module, skipping.. (explicit path configured)"
-                );
-                return;
-            }
-        } else if (!(await python.checkRstLintInstall())) {
-            logger.debug("Didn't detect rst-lint module, skipping..");
-            return;
-        }
-
-        const version = await python.checkRstLintVersion();
-        if (
-            !(await validateSupportedRelease(
+    // Register every desktop provider. Each provider applies disabledLinters
+    // against the document URI, so a global default cannot disable a tool in
+    // another workspace root that enables it.
+    const doc8 = setupDoc8Linter(context, configuration, logger, python);
+    setupRstCheckLinter(context, configuration, logger, python);
+    const rstlint = new RstLintingProvider(
+        'rst-lint',
+        'restructuredtext_lint.cli',
+        resource => configuration.getRstLintPath(resource),
+        null,
+        resource => configuration.getRstLintExtraArgs(resource),
+        logger,
+        python,
+        resource => doc8.isAvailable(resource),
+        'restructuredtext-lint',
+        (resource, version) =>
+            validateSupportedRelease(
                 'rst-lint',
                 version,
                 configuration,
                 logger,
-                rstlintPath
-            ))
-        ) {
-            return;
-        }
-
-        const rstlint = new RstLintingProvider(
-            'rst-lint',
-            'restructuredtext_lint.cli',
-            rstlintPath ?? null,
-            null,
-            configuration.getRstLintExtraArgs(),
-            logger,
-            python
-        );
-        rstlint.activate(context.subscriptions);
-        logger.info('Enabled rst-lint linting...');
-    }
+                configuration.getRstLintPath(resource),
+                resource,
+                python
+            )
+    );
+    rstlint.activate(context.subscriptions);
+    logger.info('Enabled rst-lint linting...');
 }
 
-async function setupDoc8Linter(
+function setupDoc8Linter(
     context: vscode.ExtensionContext,
     configuration: Configuration,
     logger: Logger,
     python: Python
-): Promise<boolean> {
-    const doc8Path = configuration.getDoc8Path();
-    if (doc8Path) {
-        if (!(await python.checkDoc8Install())) {
-            logger.warning(
-                "Didn't detect doc8 module, skipping.. (explicit path configured)"
-            );
-            return false;
-        }
-    } else if (!(await python.checkDoc8Install())) {
-        logger.debug("Didn't detect doc8 module, skipping..");
-        return false;
-    }
-
-    const version = await python.checkDoc8Version();
-    if (
-        !(await validateSupportedRelease(
-            'doc8',
-            version,
-            configuration,
-            logger,
-            doc8Path
-        ))
-    ) {
-        return false;
-    }
-
+): RstLintingProvider {
     const doc8 = new RstLintingProvider(
         'doc8',
         'doc8',
-        doc8Path ?? null,
+        resource => configuration.getDoc8Path(resource),
         null,
-        configuration.getDoc8ExtraArgs(),
+        resource => configuration.getDoc8ExtraArgs(resource),
         logger,
-        python
+        python,
+        undefined,
+        'doc8',
+        (resource, version) =>
+            validateSupportedRelease(
+                'doc8',
+                version,
+                configuration,
+                logger,
+                configuration.getDoc8Path(resource),
+                resource,
+                python
+            )
     );
     doc8.activate(context.subscriptions);
     logger.info('Enabled doc8 linting...');
-    return true; // doc8 supersedes rst-lint.
+    return doc8;
 }
 
-async function setupRstCheckLinter(
+function setupRstCheckLinter(
     context: vscode.ExtensionContext,
     configuration: Configuration,
     logger: Logger,
     python: Python
-): Promise<void> {
-    const rstcheckPath = configuration.getRstCheckPath();
-    if (rstcheckPath) {
-        if (!(await python.checkRstCheckInstall())) {
-            logger.warning(
-                "Didn't detect rstcheck module, skipping.. (explicit path configured)"
-            );
-            return;
-        }
-    } else if (!(await python.checkRstCheckInstall())) {
-        logger.debug("Didn't detect rstcheck module, skipping..");
-        return;
-    }
-
-    const version = await python.checkRstCheckVersion();
-    if (
-        !(await validateSupportedRelease(
-            'rstcheck',
-            version,
-            configuration,
-            logger,
-            rstcheckPath
-        ))
-    ) {
-        return;
-    }
-
-    const major = require('semver/functions/major');
-    const semver = require('semver');
-    const coerced = semver.coerce(version.trim());
-    const value = coerced ? major(coerced.version) : 0;
-
-    const module = value >= 6 ? 'rstcheck._cli' : null;
-    const executableName = value >= 6 ? null : 'rstcheck';
-
+): void {
     const rstcheck = new RstLintingProvider(
         'rstcheck',
-        module,
-        rstcheckPath ?? null,
-        executableName,
-        configuration.getRstCheckExtraArgs(),
+        null,
+        resource => configuration.getRstCheckPath(resource),
+        'rstcheck',
+        resource => configuration.getRstCheckExtraArgs(resource),
         logger,
-        python
+        python,
+        undefined,
+        'rstcheck',
+        (resource, version) =>
+            validateSupportedRelease(
+                'rstcheck',
+                version,
+                configuration,
+                logger,
+                configuration.getRstCheckPath(resource),
+                resource,
+                python
+            )
     );
     rstcheck.activate(context.subscriptions);
     logger.info('Enabled rstcheck linting...');
@@ -229,7 +168,9 @@ async function validateSupportedRelease(
     detectedVersion: string,
     configuration: Configuration,
     logger: Logger,
-    configuredExecutablePath?: string
+    configuredExecutablePath?: string,
+    resource?: vscode.Uri,
+    python?: Python
 ): Promise<boolean> {
     const semver = require('semver');
     const policy = releasePolicies[linterName];
@@ -251,7 +192,9 @@ async function validateSupportedRelease(
         policy,
         normalized,
         configuration,
-        configuredExecutablePath
+        configuredExecutablePath,
+        resource,
+        python
     );
     return false;
 }
@@ -260,9 +203,14 @@ async function promptToUpgrade(
     policy: (typeof releasePolicies)[keyof typeof releasePolicies],
     detectedVersion: string,
     configuration: Configuration,
-    configuredExecutablePath?: string
+    configuredExecutablePath?: string,
+    resource?: vscode.Uri,
+    python?: Python
 ): Promise<void> {
-    const promptKey = `${policy.name}:${detectedVersion}`;
+    const rootPath = resource && configuration.getRootPath(resource);
+    const promptKey = rootPath
+        ? `${policy.name}:${detectedVersion}:${rootPath}`
+        : `${policy.name}:${detectedVersion}`;
     if (shownUpgradePrompts.has(promptKey)) {
         return;
     }
@@ -272,10 +220,11 @@ async function promptToUpgrade(
     const suggestedCommand = await getUpgradeCommand(
         policy,
         configuration,
-        configuredExecutablePath
+        configuredExecutablePath,
+        resource
     );
     promptedUpgradeCommands.set(promptKey, suggestedCommand);
-    if (configuration.getLinterInstallRecommendationDisabled()) {
+    if (configuration.getLinterInstallRecommendationDisabled(resource)) {
         return;
     }
     if (process.env.RST_LINTER_TEST_SUPPRESS_PROMPTS === '1') {
@@ -315,6 +264,7 @@ async function promptToUpgrade(
                 vscode.window.createTerminal('reStructuredText');
             terminal.show(true);
             terminal.sendText(suggestedCommand, true);
+            python?.clearProbeCache();
         }
     } else if (selection === installLabel) {
         if (!upgradePromptTestMode) {
@@ -324,25 +274,16 @@ async function promptToUpgrade(
             );
         }
     } else if (selection === neverAskLabel) {
-        await configuration.setLinterInstallRecommendationDisabled();
+        await configuration.setLinterInstallRecommendationDisabled(resource);
     }
-}
-
-function getPromptResource(): vscode.Uri | undefined {
-    const activeDocument = vscode.window.activeTextEditor?.document;
-    if (activeDocument?.uri) {
-        return activeDocument.uri;
-    }
-
-    return vscode.workspace.workspaceFolders?.[0]?.uri;
 }
 
 async function getUpgradeCommand(
     policy: (typeof releasePolicies)[keyof typeof releasePolicies],
     configuration: Configuration,
-    configuredExecutablePath?: string
+    configuredExecutablePath?: string,
+    resource?: vscode.Uri
 ): Promise<string> {
-    const resource = getPromptResource();
     const envInfo = await getPythonEnvironmentInfo(
         resource,
         configuration,

@@ -18,11 +18,21 @@ export default class RstLintingProvider implements ILinter {
     public constructor(
         public name: string,
         private module: string | null,
-        private path: string | null,
+        private readonly getConfiguredPath: (
+            resource: Uri
+        ) => string | undefined,
         private executableName: string | null,
-        private extraArgs: string[],
+        private readonly getExtraArgs: (resource: Uri) => string[] | undefined,
         private readonly logger: Logger,
-        private readonly python: Python
+        private readonly python: Python,
+        private readonly fallbackIsAvailable?: (
+            resource: Uri
+        ) => Promise<boolean>,
+        private readonly packageName?: string,
+        private readonly validateVersion?: (
+            resource: Uri,
+            version: string
+        ) => Promise<boolean>
     ) {}
 
     public activate(subscriptions: Disposable[]) {
@@ -36,18 +46,19 @@ export default class RstLintingProvider implements ILinter {
         let module: string[] = [];
         const configuration = container.get<Configuration>(TYPES.Configuration);
 
-        let build = this.path; // IMPORTANT: custom path takes higher priority than module name.
-        if (build === null && this.module !== null) {
-            const python = await configuration.getPythonPath(resource);
+        let build = this.getConfiguredPath(resource);
+        // IMPORTANT: custom path takes higher priority than module name.
+        if (!build && this.module !== null) {
+            const python = await this.python.getExecutablePath(resource);
             if (python) {
                 build = '"' + python + '"';
                 module = module.concat(['-m', this.module]);
             }
-        } else if (build !== null) {
+        } else if (build) {
             build = '"' + build + '"';
         }
 
-        if (build === null) {
+        if (!build) {
             build = await this.resolveExecutablePath(resource);
         }
 
@@ -56,12 +67,49 @@ export default class RstLintingProvider implements ILinter {
             module,
             fileArgs: [],
             bufferArgs: [],
-            extraArgs: this.extraArgs.map(value =>
+            extraArgs: (this.getExtraArgs(resource) ?? []).map(value =>
                 configuration.expandMacro(value, resource)
             ),
             runTrigger: configuration.getRunType(resource),
             rootPath: configuration.getRootPath(resource),
         };
+    }
+
+    public async isAvailable(resource: Uri): Promise<boolean> {
+        const configuration = container.get<Configuration>(TYPES.Configuration);
+        const disabled = configuration.getLinterDisabled(resource) ?? [];
+        if (disabled.includes(this.name)) {
+            return false;
+        }
+        const configuredPath = this.getConfiguredPath(resource);
+        if (configuredPath) {
+            if (!this.packageName || !this.validateVersion) {
+                return true;
+            }
+            const version = await this.python.getPackageVersionForExecutable(
+                configuredPath,
+                this.packageName
+            );
+            return version ? this.validateVersion(resource, version) : false;
+        }
+        if (
+            this.fallbackIsAvailable &&
+            (await this.fallbackIsAvailable(resource))
+        ) {
+            return false;
+        }
+        const available = await this.python.isModuleAvailable(
+            resource,
+            this.module ?? this.name
+        );
+        if (!available || !this.packageName || !this.validateVersion) {
+            return available;
+        }
+        const version = await this.python.getPackageVersion(
+            resource,
+            this.packageName
+        );
+        return version ? this.validateVersion(resource, version) : false;
     }
 
     public process(contents: string[]): Diagnostic[] {
@@ -73,8 +121,7 @@ export default class RstLintingProvider implements ILinter {
             return this.name;
         }
 
-        const configuration = container.get<Configuration>(TYPES.Configuration);
-        const python = await configuration.getPythonPath(resource);
+        const python = await this.python.getExecutablePath(resource);
         if (!python) {
             return this.executableName;
         }

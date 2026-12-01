@@ -2,6 +2,7 @@
 
 import {inject, injectable, named} from 'inversify';
 import * as cp from 'child_process';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {Uri} from 'vscode';
 import {Configuration} from './configuration';
@@ -21,6 +22,15 @@ export class Python {
     private reportedUnsupportedVersion: string | null = null;
     private pythonPath: string | undefined;
     private ready: boolean = false;
+    private readonly versionByExecutable = new Map<
+        string,
+        Promise<{major: number; minor: number} | null>
+    >();
+    private readonly moduleAvailability = new Map<string, Promise<boolean>>();
+    private readonly packageVersions = new Map<
+        string,
+        Promise<string | undefined>
+    >();
 
     public constructor(
         @inject(TYPES.Logger)
@@ -265,6 +275,119 @@ export class Python {
         }
     }
 
+    public async isModuleAvailable(
+        resource: Uri | undefined,
+        module: string
+    ): Promise<boolean> {
+        const pythonPath = await this.getExecutablePath(resource);
+        if (!pythonPath) {
+            return false;
+        }
+        const key = `${pythonPath}\0${module}`;
+        let result = this.moduleAvailability.get(key);
+        if (!result) {
+            result = (async () => {
+                try {
+                    await this.execWithPath(
+                        `"${pythonPath}"`,
+                        30000,
+                        '-c',
+                        `"import ${module};"`
+                    );
+                    return true;
+                } catch {
+                    return false;
+                }
+            })();
+            this.moduleAvailability.set(key, result);
+        }
+        return result;
+    }
+
+    public async getPackageVersion(
+        resource: Uri | undefined,
+        packageName: string
+    ): Promise<string | undefined> {
+        const pythonPath = await this.getExecutablePath(resource);
+        if (!pythonPath) {
+            return undefined;
+        }
+        const key = `${pythonPath}\0${packageName}`;
+        let result = this.packageVersions.get(key);
+        if (!result) {
+            result = (async () => {
+                try {
+                    return (
+                        await this.execWithPath(
+                            `"${pythonPath}"`,
+                            30000,
+                            '-c',
+                            `"import importlib.metadata as m; print(m.version('${packageName}'))"`
+                        )
+                    ).trim();
+                } catch {
+                    return undefined;
+                }
+            })();
+            this.packageVersions.set(key, result);
+        }
+        return result;
+    }
+
+    public async getPackageVersionForExecutable(
+        executablePath: string,
+        packageName: string
+    ): Promise<string | undefined> {
+        const key = `executable:${executablePath}\0${packageName}`;
+        let result = this.packageVersions.get(key);
+        if (!result) {
+            result = this.getPackageVersionForExecutableUncached(
+                executablePath,
+                packageName
+            );
+            this.packageVersions.set(key, result);
+        }
+        return result;
+    }
+
+    private async getPackageVersionForExecutableUncached(
+        executablePath: string,
+        packageName: string
+    ): Promise<string | undefined> {
+        const pythonPath = path.join(
+            path.dirname(executablePath),
+            process.platform === 'win32' ? 'python.exe' : 'python'
+        );
+        try {
+            return (
+                await this.execWithPath(
+                    `"${pythonPath}"`,
+                    30000,
+                    '-c',
+                    `"import importlib.metadata as m; print(m.version('${packageName}'))"`
+                )
+            ).trim();
+        } catch {
+            try {
+                return (
+                    await this.execWithPath(
+                        `"${executablePath}"`,
+                        30000,
+                        '--version'
+                    )
+                ).trim();
+            } catch {
+                return undefined;
+            }
+        }
+    }
+
+    public clearProbeCache(): void {
+        this.versionByExecutable.clear();
+        this.moduleAvailability.clear();
+        this.packageVersions.clear();
+    }
+
     /**
      * Return a supported interpreter selected for a resource in a form
      * suitable for child_process.spawn. This avoids the mutable interpreter
@@ -324,6 +447,17 @@ export class Python {
     }
 
     private async getVersionForPath(
+        pythonPath: string
+    ): Promise<{major: number; minor: number} | null> {
+        let result = this.versionByExecutable.get(pythonPath);
+        if (!result) {
+            result = this.getVersionForPathUncached(pythonPath);
+            this.versionByExecutable.set(pythonPath, result);
+        }
+        return result;
+    }
+
+    private async getVersionForPathUncached(
         pythonPath: string
     ): Promise<{major: number; minor: number} | null> {
         try {

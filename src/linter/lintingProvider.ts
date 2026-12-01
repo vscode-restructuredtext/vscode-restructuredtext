@@ -6,9 +6,6 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import {Logger} from '../util/logger';
-import {Configuration} from '../util/configuration';
-import container from '../inversify.config';
-import {TYPES} from '../types';
 import {Python} from '../util/python';
 import {ThrottledDelayer} from '../util/async';
 import {LineDecoder} from '../util/lineDecoder';
@@ -51,15 +48,14 @@ export interface ILinter {
     languageId: string;
     name: string;
     loadConfiguration: (resource: vscode.Uri) => Promise<ILinterConfiguration>;
+    isAvailable?: (resource: vscode.Uri) => Promise<boolean>;
     process: (output: string[]) => vscode.Diagnostic[];
 }
 
 export class LintingProvider {
     public linterConfiguration: ILinterConfiguration;
 
-    private executableNotFound: boolean;
-
-    private documentListener: vscode.Disposable;
+    private readonly executablesNotFound = new Set<string>();
     private diagnosticCollection: vscode.DiagnosticCollection;
     private delayers: {[key: string]: ThrottledDelayer<void>};
 
@@ -68,7 +64,7 @@ export class LintingProvider {
         private readonly logger: Logger,
         private readonly python: Python
     ) {
-        this.executableNotFound = false;
+        this.delayers = Object.create(null);
     }
 
     public activate(subscriptions: vscode.Disposable[]) {
@@ -96,6 +92,16 @@ export class LintingProvider {
             this,
             subscriptions
         );
+        vscode.workspace.onDidChangeTextDocument(
+            event => this.triggerLint(event.document, true),
+            null,
+            subscriptions
+        );
+        vscode.workspace.onDidSaveTextDocument(
+            this.triggerLint,
+            this,
+            subscriptions
+        );
         vscode.workspace.onDidCloseTextDocument(
             textDocument => {
                 this.diagnosticCollection.delete(textDocument.uri);
@@ -113,65 +119,49 @@ export class LintingProvider {
 
     private resetConfiguration(): void {
         this.linterConfiguration = null;
-        vscode.workspace.textDocuments.forEach(this.triggerLint, this);
-    }
-
-    private async loadConfiguration(resource: vscode.Uri): Promise<void> {
-        const oldExecutable =
-            this.linterConfiguration && this.linterConfiguration.executable;
-        this.linterConfiguration =
-            await this.linter.loadConfiguration(resource);
-
+        this.executablesNotFound.clear();
+        this.python.clearProbeCache();
         this.delayers = Object.create(null);
-        if (this.executableNotFound) {
-            this.executableNotFound =
-                oldExecutable === this.linterConfiguration.executable;
-        }
-        if (this.documentListener) {
-            this.documentListener.dispose();
-        }
-        if (
-            RunTrigger.from(this.linterConfiguration.runTrigger) ===
-            RunTrigger.onType
-        ) {
-            this.documentListener = vscode.workspace.onDidChangeTextDocument(
-                e => {
-                    this.triggerLint(e.document);
-                }
-            );
-        } else {
-            this.documentListener = vscode.workspace.onDidSaveTextDocument(
-                this.triggerLint,
-                this
-            );
-        }
-        this.documentListener = vscode.workspace.onDidSaveTextDocument(
-            this.triggerLint,
-            this
-        );
-        // Configuration has changed. Reevaluate all documents.
+        vscode.workspace.textDocuments.forEach(textDocument => {
+            void this.triggerLint(textDocument);
+        });
     }
 
     private async triggerLint(
-        textDocument: vscode.TextDocument
+        textDocument: vscode.TextDocument,
+        isChange = false
     ): Promise<void> {
-        const configuration = container.get<Configuration>(TYPES.Configuration);
-        const currentFolder = configuration.getRootPath(textDocument.uri);
         if (
-            this.linterConfiguration === null ||
-            (currentFolder &&
-                this.linterConfiguration.rootPath !== currentFolder)
+            textDocument.languageId !== this.linter.languageId ||
+            textDocument.uri.scheme !== 'file'
         ) {
-            await this.loadConfiguration(textDocument.uri);
+            return;
+        }
+        // Keep this configuration local to the document. Sharing one mutable
+        // value causes a delayed lint in one workspace root to inherit another
+        // root's executable or run setting.
+        const linterConfiguration = await this.linter.loadConfiguration(
+            textDocument.uri
+        );
+        this.linterConfiguration = linterConfiguration;
+
+        if (
+            this.executablesNotFound.has(linterConfiguration.executable) ||
+            RunTrigger.from(linterConfiguration.runTrigger) ===
+                RunTrigger.off ||
+            (isChange &&
+                RunTrigger.from(linterConfiguration.runTrigger) !==
+                    RunTrigger.onType)
+        ) {
+            this.diagnosticCollection.delete(textDocument.uri);
+            return;
         }
 
         if (
-            textDocument.languageId !== this.linter.languageId ||
-            textDocument.uri.scheme !== 'file' ||
-            this.executableNotFound ||
-            RunTrigger.from(this.linterConfiguration.runTrigger) ===
-                RunTrigger.off
+            this.linter.isAvailable &&
+            !(await this.linter.isAvailable(textDocument.uri))
         ) {
+            this.diagnosticCollection.delete(textDocument.uri);
             return;
         }
 
@@ -179,23 +169,32 @@ export class LintingProvider {
         let delayer = this.delayers[key];
         if (!delayer) {
             delayer = new ThrottledDelayer<void>(
-                RunTrigger.from(this.linterConfiguration.runTrigger) ===
+                RunTrigger.from(linterConfiguration.runTrigger) ===
                     RunTrigger.onType
                     ? 250
                     : 0
             );
             this.delayers[key] = delayer;
         }
-        delayer.trigger(() => this.doLint(textDocument));
+        void delayer.trigger(() =>
+            this.doLint(textDocument, linterConfiguration)
+        );
     }
 
-    private async doLint(textDocument: vscode.TextDocument): Promise<void> {
-        if (!(await this.python.checkPython(textDocument.uri, false))) {
+    private async doLint(
+        textDocument: vscode.TextDocument,
+        linterConfiguration: ILinterConfiguration
+    ): Promise<void> {
+        // Resolve the interpreter from the document URI. Do not rely on the
+        // mutable interpreter selected while the extension was activated: a
+        // multi-root workspace may use a different environment per document.
+        if (!(await this.python.getExecutablePath(textDocument.uri))) {
+            this.diagnosticCollection.delete(textDocument.uri);
             return;
         }
 
         return new Promise<void>(resolve => {
-            const executable = this.linterConfiguration.executable;
+            const executable = linterConfiguration.executable;
             const decoder = new LineDecoder();
             let diagnostics: vscode.Diagnostic[] = [];
             const file = '"' + textDocument.fileName + '"';
@@ -206,17 +205,17 @@ export class LintingProvider {
                 ? {cwd, shell: true}
                 : undefined;
             let args: string[] = [];
-            args = args.concat(this.linterConfiguration.module);
+            args = args.concat(linterConfiguration.module);
             if (
-                RunTrigger.from(this.linterConfiguration.runTrigger) ===
+                RunTrigger.from(linterConfiguration.runTrigger) ===
                 RunTrigger.onSave
             ) {
-                args = args.concat(this.linterConfiguration.fileArgs.slice(0));
+                args = args.concat(linterConfiguration.fileArgs.slice(0));
                 args.push(file);
             } else {
                 args.push(file);
             }
-            args = args.concat(this.linterConfiguration.extraArgs);
+            args = args.concat(linterConfiguration.extraArgs);
 
             const childProcess = safeSpawn(executable, args, options);
             this.logger.debug(
@@ -225,7 +224,7 @@ export class LintingProvider {
                 }).`
             );
             childProcess.on('error', (error: Error) => {
-                if (this.executableNotFound) {
+                if (this.executablesNotFound.has(executable)) {
                     resolve();
                     return;
                 }
@@ -240,7 +239,8 @@ export class LintingProvider {
                 }
                 this.logger.debug(`[linter] ${message}`);
                 vscode.window.showInformationMessage(message);
-                this.executableNotFound = true;
+                this.executablesNotFound.add(executable);
+                this.diagnosticCollection.delete(textDocument.uri);
                 resolve();
             });
 
@@ -259,7 +259,7 @@ export class LintingProvider {
 
             if (childProcess.pid) {
                 if (
-                    RunTrigger.from(this.linterConfiguration.runTrigger) ===
+                    RunTrigger.from(linterConfiguration.runTrigger) ===
                     RunTrigger.onType
                 ) {
                     childProcess.stdin.write(textDocument.getText());
