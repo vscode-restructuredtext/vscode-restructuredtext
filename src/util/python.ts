@@ -41,7 +41,7 @@ export class Python {
     }
 
     public async checkPython(
-        resource: vscode.Uri,
+        resource?: vscode.Uri,
         showInformation = true
     ): Promise<boolean> {
         const path =
@@ -244,18 +244,56 @@ export class Python {
         return null;
     }
 
-    public async checkRstformatInstall(): Promise<boolean> {
+    public async checkRstformatInstall(resource?: Uri): Promise<boolean> {
         try {
-            await this.exec('-m', 'pip', 'show', 'rstformat');
+            const pythonPath = await this.getExecutablePath(resource);
+            if (!pythonPath) {
+                return false;
+            }
+            // uv environments need not include pip, so asking pip to show the
+            // package can report a false negative. Import through the selected
+            // interpreter instead.
+            await this.execWithPath(
+                `"${pythonPath}"`,
+                30000,
+                '-c',
+                '"import rstformat;"'
+            );
             return true;
         } catch (e) {
             return false;
         }
     }
 
-    public async installRstformat(): Promise<void> {
+    /**
+     * Return a supported interpreter selected for a resource in a form
+     * suitable for child_process.spawn. This avoids the mutable interpreter
+     * state used by legacy linters, so parallel formatter requests cannot
+     * cross workspace boundaries.
+     */
+    public async getExecutablePath(
+        resource?: Uri
+    ): Promise<string | undefined> {
+        const pythonPath =
+            process.env.RST_TEST_PYTHON ??
+            (await this.configuration.getPythonPath(resource));
+        if (!pythonPath) {
+            return undefined;
+        }
+        const version = await this.getVersionForPath(pythonPath);
+        return version && isSupportedPythonVersion(version.major, version.minor)
+            ? pythonPath
+            : undefined;
+    }
+
+    public async installRstformat(resource?: Uri): Promise<void> {
         try {
-            await this.execWithTimeout(
+            const pythonPath = await this.getExecutablePath(resource);
+            if (!pythonPath) {
+                throw new Error('Cannot find a supported Python interpreter.');
+            }
+            await this.execWithPath(
+                `"${pythonPath}"`,
                 600000,
                 '-m',
                 'pip',
@@ -282,11 +320,36 @@ export class Python {
         timeout: number,
         ...args: string[]
     ): Promise<string> {
-        const cmd = [this.pythonPath, ...args];
-        return new Promise<string>((resolve, reject) => {
-            this.logger.debug(
-                `Running cmd: ${this.pythonPath} ${args.join(' ')}`
+        return this.execWithPath(this.pythonPath, timeout, ...args);
+    }
+
+    private async getVersionForPath(
+        pythonPath: string
+    ): Promise<{major: number; minor: number} | null> {
+        try {
+            const output = await this.execWithPath(
+                `"${pythonPath}"`,
+                30000,
+                '-c',
+                '"import sys; print(str(sys.version_info[0]) + \'.\' + str(sys.version_info[1]))"'
             );
+            const [major, minor] = output.trim().split('.').map(Number);
+            return Number.isInteger(major) && Number.isInteger(minor)
+                ? {major, minor}
+                : null;
+        } catch {
+            return null;
+        }
+    }
+
+    private execWithPath(
+        pythonPath: string | undefined,
+        timeout: number,
+        ...args: string[]
+    ): Promise<string> {
+        const cmd = [pythonPath, ...args];
+        return new Promise<string>((resolve, reject) => {
+            this.logger.debug(`Running cmd: ${pythonPath} ${args.join(' ')}`);
             if (typeof cp.exec !== 'function') {
                 reject('cp.exec is undefined');
                 return;

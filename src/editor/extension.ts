@@ -15,7 +15,6 @@ import * as listEditing from './listEditing';
 import {setContext} from './setContext';
 import {Python} from '../util/python';
 import {Logger} from '../util/logger';
-import {MINIMUM_PYTHON} from '../util/pythonVersion';
 
 const IME_SUPPRESSION_COMMAND =
     'restructuredtext.editor.ime.toggleKeybindingSuppression';
@@ -92,9 +91,12 @@ function updateImeStatusBar(
     item.show();
 }
 
-function registerFormatter(context: vscode.ExtensionContext): void {
+function registerFormatter(
+    context: vscode.ExtensionContext,
+    python?: Python
+): void {
     formatterRegistered = true;
-    const formatter = new ReStructuredTextFormattingProvider();
+    const formatter = new ReStructuredTextFormattingProvider(python);
     const formatterSelector: vscode.DocumentSelector = [
         {language: 'restructuredtext', scheme: 'file'},
         {language: 'restructuredtext', scheme: 'untitled'},
@@ -114,9 +116,24 @@ function registerFormatter(context: vscode.ExtensionContext): void {
     );
 }
 
+async function checkRstformatInWorkspace(python: Python): Promise<boolean> {
+    const folders = vscode.workspace.workspaceFolders;
+    if (!folders || folders.length === 0) {
+        return python.checkRstformatInstall();
+    }
+
+    for (const folder of folders) {
+        if (await python.checkRstformatInstall(folder.uri)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 async function promptRstformatInstall(
     context: vscode.ExtensionContext,
-    python: any
+    python: any,
+    resource?: vscode.Uri
 ): Promise<boolean> {
     const selected = await vscode.window.showInformationMessage(
         'The reStructuredText formatter (rstformat) is not installed. Would you like to install it now?',
@@ -126,7 +143,7 @@ async function promptRstformatInstall(
     );
 
     if (selected === 'Install') {
-        await python.installRstformat();
+        await python.installRstformat(resource);
         return true;
     } else if (selected === 'Learn More') {
         vscode.env.openExternal(
@@ -283,37 +300,39 @@ export async function activate(
     if (process.env.RST_TEST_MODE === '1') {
         // Keep tests deterministic: register the provider without waiting
         // for prompts or probing the configured Python environment.
-        registerFormatter(context);
+        registerFormatter(context, python);
     } else if (python && logger) {
-        if (!python.isReady()) {
-            logger.info(
-                `Formatting is disabled because Python ${MINIMUM_PYTHON.major}.${MINIMUM_PYTHON.minor} or newer is required.`
-            );
-        } else {
-            const rstformatAvailable = await python.checkRstformatInstall();
+        const rstformatAvailable = await checkRstformatInWorkspace(python);
 
-            if (!rstformatAvailable) {
-                // Do not block activation on a UI prompt: commands must be
-                // available even when the user never answers it.
-                void promptRstformatInstall(context, python)
-                    .then(async shouldEnable => {
-                        if (!shouldEnable) {
-                            return;
-                        }
-                        if (!(await python.checkRstformatInstall())) {
-                            logger.warning(
-                                'rstformat installation failed or was cancelled'
-                            );
-                        } else {
-                            registerFormatter(context);
-                        }
-                    })
-                    .catch(error => {
-                        logger.error(`rstformat activation failed: ${error}`);
-                    });
-            } else {
-                registerFormatter(context);
-            }
+        if (!rstformatAvailable) {
+            // Do not block activation on a UI prompt: commands must be
+            // available even when the user never answers it.
+            void promptRstformatInstall(
+                context,
+                python,
+                vscode.workspace.workspaceFolders?.[0]?.uri
+            )
+                .then(async shouldEnable => {
+                    if (!shouldEnable) {
+                        return;
+                    }
+                    if (
+                        !(await python.checkRstformatInstall(
+                            vscode.workspace.workspaceFolders?.[0]?.uri
+                        ))
+                    ) {
+                        logger.warning(
+                            'rstformat installation failed or was cancelled'
+                        );
+                    } else {
+                        registerFormatter(context, python);
+                    }
+                })
+                .catch(error => {
+                    logger.error(`rstformat activation failed: ${error}`);
+                });
+        } else {
+            registerFormatter(context, python);
         }
     } else {
         // If Python not available (web mode), still register formatter but it will fail gracefully

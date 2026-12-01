@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import * as cp from 'child_process';
 
 import {getRstformatEnv} from '../util/rstformatEnv';
+import {getRstformatCommand} from '../util/rstformatCommand';
+import {Python} from '../util/python';
 import {getWebPythonService} from '../web/pythonService';
 
 const DEFAULT_ADORNMENTS = '#*=-^"\'`:.~_+';
@@ -87,7 +89,9 @@ function buildRstformatArgs(settings: FormatterSettings): string[] {
 
 async function formatWithRstformat(
     text: string,
-    settings: FormatterSettings
+    settings: FormatterSettings,
+    python?: Python,
+    resource?: vscode.Uri
 ): Promise<string> {
     if (vscode.env.uiKind === vscode.UIKind.Web) {
         try {
@@ -102,9 +106,27 @@ async function formatWithRstformat(
         }
     }
 
+    if (!python) {
+        vscode.window.showErrorMessage(
+            'rstformat requires a selected Python environment'
+        );
+        return text;
+    }
+
+    const pythonPath = await python.getExecutablePath(resource);
+    if (!pythonPath) {
+        vscode.window.showErrorMessage(
+            'rstformat is not available in the selected Python environment'
+        );
+        return text;
+    }
+
     return new Promise<string>(resolve => {
         try {
-            const args = buildRstformatArgs(settings);
+            const command = getRstformatCommand(
+                pythonPath,
+                buildRstformatArgs(settings)
+            );
 
             if (typeof cp.spawn !== 'function') {
                 vscode.window.showErrorMessage(
@@ -114,7 +136,7 @@ async function formatWithRstformat(
                 return;
             }
 
-            const proc = cp.spawn('rstformat', args, {
+            const proc = cp.spawn(command.command, command.args, {
                 env: getRstformatEnv(),
             });
             let output = '';
@@ -181,12 +203,16 @@ export class ReStructuredTextFormattingProvider
         vscode.DocumentFormattingEditProvider,
         vscode.DocumentRangeFormattingEditProvider
 {
+    public constructor(private readonly python?: Python) {}
+
     async provideDocumentFormattingEdits(
         document: vscode.TextDocument
     ): Promise<vscode.TextEdit[]> {
         const formatted = await formatWithRstformat(
             document.getText(),
-            getSettings(document, true)
+            getSettings(document, true),
+            this.python,
+            document.uri
         );
         if (formatted === document.getText()) {
             return [];
@@ -203,7 +229,9 @@ export class ReStructuredTextFormattingProvider
     ): Promise<vscode.TextEdit[]> {
         const formatted = await formatWithRstformat(
             document.getText(range),
-            getSettings(document, false)
+            getSettings(document, false),
+            this.python,
+            document.uri
         );
         if (formatted === document.getText(range)) {
             return [];
