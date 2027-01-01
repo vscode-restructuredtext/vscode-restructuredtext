@@ -11,6 +11,7 @@ import {
     workspace,
     WorkspaceEdit,
 } from 'vscode';
+import {needsListBackspace, needsListEnter} from './listKeys';
 // import { isInFencedCodeBlock, mathEnvCheck } from './util';
 
 type IModifier = 'ctrl' | 'shift';
@@ -74,7 +75,61 @@ export function activate(context: ExtensionContext) {
         commands.registerCommand(
             'restructuredtext.editor.listEditing.onOutdentLines',
             onOutdentLines
-        )
+        ),
+        window.onDidChangeActiveTextEditor(updateKeyContexts),
+        window.onDidChangeTextEditorSelection(event => {
+            if (event.textEditor === window.activeTextEditor) {
+                updateKeyContexts();
+            }
+        }),
+        workspace.onDidChangeTextDocument(event => {
+            if (event.document === window.activeTextEditor?.document) {
+                updateKeyContexts();
+            }
+        }),
+        workspace.onDidChangeConfiguration(event => {
+            if (
+                event.affectsConfiguration(
+                    'restructuredtext.editor.ime.nativeKeysInPlainText'
+                )
+            ) {
+                updateKeyContexts();
+            }
+        })
+    );
+    updateKeyContexts();
+}
+
+// The Enter and Backspace keybindings are active only while these keys are set.
+function updateKeyContexts() {
+    const editor = window.activeTextEditor;
+    let handlesEnter = false;
+    let handlesBackspace = false;
+    if (editor?.document.languageId === 'restructuredtext') {
+        const cursor = editor.selection.active;
+        const textBeforeCursor = editor.document
+            .lineAt(cursor.line)
+            .text.substring(0, cursor.character);
+        const nativeKeys = workspace
+            .getConfiguration(
+                'restructuredtext.editor.ime',
+                editor.document.uri
+            )
+            .get<boolean>('nativeKeysInPlainText', true);
+        handlesEnter = !nativeKeys || needsListEnter(textBeforeCursor);
+        handlesBackspace =
+            !nativeKeys ||
+            needsListBackspace(textBeforeCursor, !editor.selection.isEmpty);
+    }
+    void commands.executeCommand(
+        'setContext',
+        'restructuredtext.editor.listEditing.handlesEnter',
+        handlesEnter
+    );
+    void commands.executeCommand(
+        'setContext',
+        'restructuredtext.editor.listEditing.handlesBackspace',
+        handlesBackspace
     );
 }
 

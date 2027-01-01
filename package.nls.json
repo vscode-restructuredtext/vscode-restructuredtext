@@ -13,6 +13,7 @@
     "config.orderedList.marker.enumDescriptions.one": "Always use `1.` as ordered list marker.",
     "config.orderedList.marker.enumDescriptions.ordered": "Use increasing numbers as ordered list marker.",
     "config.editor.ime.suppressKeyBindings.description": "Temporarily suppress reStructuredText `Enter` and `Backspace` keybindings while you are using an IME or other composition-based input method. Command-based list editing remains available.",
+    "config.editor.ime.nativeKeysInPlainText.description": "Let the editor handle `Enter` and `Backspace` itself outside lists and block quotes, so that input methods such as UniKey (Vietnamese) type correctly. Turn it off to route both keys through reStructuredText list editing everywhere, as in earlier versions.",
     "config.formatter.normalizeSectionUnderlines.description": "Normalize section underline and overline widths to the display width of the title text. This follows docutils-style section width calculation for Unicode text.",
     "config.formatter.normalizeSectionSpacing.description": "Insert a blank line before and after section titles when surrounding content would otherwise run together.",
     "config.formatter.trimTrailingWhitespace.description": "Trim trailing spaces and tabs while formatting reStructuredText documents.",
